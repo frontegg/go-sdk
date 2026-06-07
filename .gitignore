@@ -1,0 +1,22 @@
+# Binaries
+*.exe
+*.test
+*.out
+
+# Go workspace
+go.work
+go.work.sum
+
+# Env
+.env
+.env.e2e
+
+# Editor
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Coverage
+coverage.txt
+coverage.html
