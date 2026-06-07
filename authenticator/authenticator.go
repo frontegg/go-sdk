@@ -36,12 +36,12 @@ type Authenticator struct {
 	httpClient *http.Client
 	log        logger.Logger
 
-	mu          sync.RWMutex
-	clientID    string
-	apiKey      string
-	accessToken string
-	expiry      time.Time
-	timer       *time.Timer
+	mu           sync.RWMutex
+	clientID     string
+	apiKey       string
+	accessToken  string
+	expiry       time.Time
+	timer        *time.Timer
 	shuttingDown bool
 }
 

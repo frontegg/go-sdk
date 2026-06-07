@@ -32,11 +32,11 @@ type AuthHeader struct {
 // Entity is the decoded token. It is the union of all Frontegg token shapes;
 // unset fields are zero. Type discriminates which fields are meaningful.
 type Entity struct {
-	Sub         string   `json:"sub"`
-	TenantID    string   `json:"tenantId"`
+	Sub         string    `json:"sub"`
+	TenantID    string    `json:"tenantId"`
 	Type        TokenType `json:"type"`
-	Roles       []string `json:"roles,omitempty"`
-	Permissions []string `json:"permissions,omitempty"`
+	Roles       []string  `json:"roles,omitempty"`
+	Permissions []string  `json:"permissions,omitempty"`
 
 	UserID            string         `json:"userId,omitempty"`
 	Name              string         `json:"name,omitempty"`
