@@ -15,9 +15,10 @@
   </p>
 
   <p>
-    <a href="https://docs.frontegg.com">Documentation</a> ·
+    <a href="./docs/frontegg-go-sdk-guide.md">Full guide</a> ·
     <a href="#quickstart">Quickstart</a> ·
     <a href="#guides">Guides</a> ·
+    <a href="https://docs.frontegg.com">Frontegg docs</a> ·
     <a href="https://github.com/frontegg/go-sdk/issues">Report a bug</a>
   </p>
 </div>
@@ -120,6 +121,8 @@ The middleware reads the token from the `Authorization: Bearer …` header or th
 **Design principles:** errors are values (`errors.Is`/`errors.As`), every network call takes a `context.Context`, all clients are safe for concurrent use, and configuration is read from the standard `FRONTEGG_*` environment variables.
 
 ## Guides
+
+> 📖 Prefer a single end-to-end walkthrough? See the **[full integration guide](./docs/frontegg-go-sdk-guide.md)**.
 
 ### Protect HTTP routes
 
