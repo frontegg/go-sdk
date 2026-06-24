@@ -34,7 +34,7 @@ jobs:
 
       - name: Preview next version (pull requests)
         if: github.event_name == 'pull_request'
-        uses: go-semantic-release/action@v2
+        uses: go-semantic-release/action@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           dry: true
@@ -42,7 +42,7 @@ jobs:
 
       - name: Release (push to main / next)
         if: github.event_name == 'push'
-        uses: go-semantic-release/action@v2
+        uses: go-semantic-release/action@v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           changelog-file: docs/CHANGELOG.md
