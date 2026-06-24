@@ -111,6 +111,23 @@ _ = audits.SendAudit(ctx, audits.SendAuditParams{
 page, _ := audits.GetAudits(ctx, audits.GetAuditsParams{TenantID: "my-tenant-id", Offset: 0, Count: 50})
 ```
 
+## Hosted login (OAuth, PKCE)
+
+The hosted-login flow uses PKCE (required by OAuth 2.1). `RequestAuthorize`
+returns a `code_verifier` that you must persist (e.g. in the user's session,
+keyed by `state`) and pass back to `CodeExchange`.
+
+```go
+hl := c.HostedLogin("https://app.acme.com/oauth/callback")
+
+req, err := hl.RequestAuthorize(ctx, "some-state")
+// Redirect the user to req.URL, and store req.CodeVerifier keyed by req.State.
+
+// ...later, on the callback request, with ?code= and ?state= from the query:
+res, err := hl.CodeExchange(ctx, code, state, savedCodeVerifier)
+// res.User, res.AccessToken, res.RefreshToken
+```
+
 ## Entitlements
 
 ```go

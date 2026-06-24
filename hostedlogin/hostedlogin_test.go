@@ -51,7 +51,7 @@ func TestRequestAuthorize(t *testing.T) {
 
 	got, err := c.RequestAuthorize(context.Background(), "xyz")
 	require.NoError(t, err)
-	u, err := url.Parse(got)
+	u, err := url.Parse(got.URL)
 	require.NoError(t, err)
 	assert.Equal(t, "acme.frontegg.com", u.Host)
 	assert.Equal(t, "/oauth/authorize", u.Path)
@@ -59,6 +59,13 @@ func TestRequestAuthorize(t *testing.T) {
 	assert.Equal(t, "cid", u.Query().Get("client_id"))
 	assert.Equal(t, "https://app.acme.com/callback", u.Query().Get("redirect_uri"))
 	assert.Equal(t, "xyz", u.Query().Get("state"))
+	// space-delimited scopes (decoded from "+")
+	assert.Equal(t, "openid email profile", u.Query().Get("scope"))
+	// PKCE: challenge present, method S256, verifier returned to caller
+	assert.Equal(t, "S256", u.Query().Get("code_challenge_method"))
+	assert.NotEmpty(t, u.Query().Get("code_challenge"))
+	assert.NotEmpty(t, got.CodeVerifier)
+	assert.Equal(t, "xyz", got.State)
 }
 
 func TestCodeExchange(t *testing.T) {
@@ -77,7 +84,7 @@ func TestCodeExchange(t *testing.T) {
 	c, _ := setup(t, mux)
 	accessToken = makeToken(t, map[string]any{"sub": "user-1", "tenantId": "t-1", "type": "userToken", "email": "u@acme.com"})
 
-	res, err := c.CodeExchange(context.Background(), "the-code", "xyz")
+	res, err := c.CodeExchange(context.Background(), "the-code", "xyz", "the-verifier")
 	require.NoError(t, err)
 	assert.Equal(t, "refresh-1", res.RefreshToken)
 	assert.Equal(t, accessToken, res.AccessToken)
@@ -89,4 +96,5 @@ func TestCodeExchange(t *testing.T) {
 	assert.Equal(t, "Basic Y2lkOmtleQ==", gotAuth)
 	assert.Equal(t, "the-code", gotBody["code"])
 	assert.Equal(t, "authorization_code", gotBody["grant_type"])
+	assert.Equal(t, "the-verifier", gotBody["code_verifier"])
 }

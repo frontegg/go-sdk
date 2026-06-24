@@ -19,7 +19,7 @@ func TestCodeExchangeServerError(t *testing.T) {
 	})
 	c, _ := setup(t, mux)
 
-	_, err := c.CodeExchange(context.Background(), "bad", "")
+	_, err := c.CodeExchange(context.Background(), "bad", "", "verifier")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "bad code")
 }

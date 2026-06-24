@@ -4,6 +4,8 @@ package hostedlogin
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -19,6 +21,16 @@ import (
 	"github.com/frontegg/go-sdk/httpclient"
 	"github.com/frontegg/go-sdk/identity"
 )
+
+// AuthorizationRequest is the result of RequestAuthorize. The caller redirects
+// the user to URL, and must persist CodeVerifier (e.g. in the user's session,
+// keyed by State) to pass back to CodeExchange — PKCE requires the same verifier
+// at both ends of the flow.
+type AuthorizationRequest struct {
+	URL          string
+	State        string
+	CodeVerifier string
+}
 
 // CodeExchangeResponse holds the result of exchanging an authorization code.
 type CodeExchangeResponse struct {
@@ -79,43 +91,60 @@ func New(redirectURI string, creds identity.Credentials, opts ...Option) *Client
 }
 
 // RequestAuthorize builds the URL the user should be redirected to in order to
-// authenticate with Frontegg. state, if non-empty, is echoed back on the
-// code-exchange response.
-func (c *Client) RequestAuthorize(ctx context.Context, state string) (string, error) {
+// authenticate with Frontegg, using PKCE (required by OAuth 2.1). state, if
+// non-empty, is echoed back on the code-exchange response. The returned
+// CodeVerifier must be persisted by the caller and passed to CodeExchange.
+func (c *Client) RequestAuthorize(ctx context.Context, state string) (*AuthorizationRequest, error) {
 	base, err := c.getBaseURL(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	u, err := url.Parse(base)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
+
+	verifier, challenge, err := generatePKCE()
+	if err != nil {
+		return nil, err
+	}
+
 	u.Path = "/oauth/authorize"
 	q := url.Values{}
 	q.Set("response_type", "code")
 	q.Set("client_id", c.creds.ClientID)
-	q.Set("scope", "openid+email+profile")
+	// Space-delimited scopes per OAuth; url.Values encodes the spaces as "+".
+	q.Set("scope", "openid email profile")
 	q.Set("redirect_uri", c.redirectURI)
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", "S256")
 	if state != "" {
 		q.Set("state", state)
 	}
 	u.RawQuery = q.Encode()
-	return u.String(), nil
+
+	return &AuthorizationRequest{
+		URL:          u.String(),
+		State:        state,
+		CodeVerifier: verifier,
+	}, nil
 }
 
 // CodeExchange verifies the one-time code and exchanges it for the user profile
-// and tokens.
-func (c *Client) CodeExchange(ctx context.Context, code, state string) (*CodeExchangeResponse, error) {
+// and tokens. codeVerifier must be the value returned by RequestAuthorize for
+// this flow (PKCE).
+func (c *Client) CodeExchange(ctx context.Context, code, state, codeVerifier string) (*CodeExchangeResponse, error) {
 	api, err := c.ensureAPIClient(ctx)
 	if err != nil {
 		return nil, err
 	}
 
 	resp, err := api.Post(ctx, c.cfg.OAuthService+"/token", map[string]string{
-		"grant_type":   "authorization_code",
-		"code":         code,
-		"redirect_uri": c.redirectURI,
-		"state":        state,
+		"grant_type":    "authorization_code",
+		"code":          code,
+		"redirect_uri":  c.redirectURI,
+		"state":         state,
+		"code_verifier": codeVerifier,
 	}, map[string]string{
 		"Authorization": c.authorizationHeader(),
 	})
@@ -205,6 +234,19 @@ func (c *Client) ensureAPIClient(ctx context.Context) (*httpclient.Client, error
 	c.auth = auth
 	c.apiClient = httpclient.New(auth, httpclient.WithHTTPClient(c.httpRaw))
 	return c.apiClient, nil
+}
+
+// generatePKCE creates a PKCE code_verifier (43-char base64url) and its S256
+// code_challenge, per RFC 7636.
+func generatePKCE() (verifier, challenge string, err error) {
+	buf := make([]byte, 32)
+	if _, err = rand.Read(buf); err != nil {
+		return "", "", err
+	}
+	verifier = base64.RawURLEncoding.EncodeToString(buf)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge = base64.RawURLEncoding.EncodeToString(sum[:])
+	return verifier, challenge, nil
 }
 
 // decodeAccessToken decodes (without verifying) the access token into an Entity.
