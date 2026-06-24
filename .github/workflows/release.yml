@@ -1,0 +1,49 @@
+name: Release
+
+# A Go module's version IS its semver git tag — there is no registry publish and
+# no version field to bump. This workflow derives the next version from the
+# Conventional Commits since the last tag and, on push to a release branch,
+# creates the vX.Y.Z tag + GitHub release (with generated notes / changelog).
+# On pull requests it runs a dry-run so you can preview the next version.
+
+on:
+  push:
+    branches: [main, next]
+  pull_request:
+    branches: [main, next]
+
+permissions:
+  contents: write # create tags & releases
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history so commit analysis sees all tags
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: true
+
+      - name: Test
+        run: go test ./...
+
+      - name: Preview next version (pull requests)
+        if: github.event_name == 'pull_request'
+        uses: go-semantic-release/action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          dry: true
+          allow-initial-development-versions: true
+
+      - name: Release (push to main / next)
+        if: github.event_name == 'push'
+        uses: go-semantic-release/action@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          changelog-file: docs/CHANGELOG.md
+          allow-initial-development-versions: true
