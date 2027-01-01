@@ -15,6 +15,8 @@ import (
 	"github.com/frontegg/go-sdk/internal/logger"
 )
 
+const jwksPath = "/resources/configurations/v1/.well-known/jwks.json"
+
 // Credentials are the vendor client ID and API key.
 type Credentials struct {
 	ClientID string
@@ -78,7 +80,7 @@ func New(creds Credentials, opts ...Option) *Client {
 		log:          logger.Default(),
 		authResolver: &authorizationResolver{},
 	}
-	c.publicKeys = newPublicKeyStore(c.fetchPublicKey)
+	c.publicKeys = newPublicKeyStore(c.fetchPublicKeys)
 	for _, o := range opts {
 		o(c)
 	}
@@ -92,16 +94,20 @@ func New(creds Credentials, opts ...Option) *Client {
 	return c
 }
 
-// GetPublicKey returns the vendor's JWT public key, fetching and caching it on
-// first use.
+// GetPublicKey returns the vendor's first JWT public key, fetching and caching
+// the keys on first use.
 func (c *Client) GetPublicKey(ctx context.Context) (string, error) {
-	return c.publicKeys.get(ctx)
+	snapshot, err := c.publicKeys.get(ctx)
+	if err != nil {
+		return "", err
+	}
+	return snapshot.keys[0].pem, nil
 }
 
 // ValidateToken validates a token of the given header type and returns the
 // decoded entity. For JWTHeader tokens a leading "Bearer " prefix is stripped.
 func (c *Client) ValidateToken(ctx context.Context, token string, opts *ValidateTokenOptions, headerType AuthHeaderType) (*Entity, error) {
-	formatted, publicKey, err := c.extractCredentials(ctx, token, headerType)
+	formatted, snapshot, err := c.extractCredentials(ctx, token, headerType)
 	if err != nil {
 		return nil, err
 	}
@@ -110,7 +116,7 @@ func (c *Client) ValidateToken(ctx context.Context, token string, opts *Validate
 	if err != nil {
 		return nil, err
 	}
-	return c.validateWithKeyRefresh(ctx, publicKey, func(key string) (*Entity, error) {
+	return c.validateWithKeyRefresh(ctx, formatted, snapshot, func(key string) (*Entity, error) {
 		return resolver.validateToken(ctx, formatted, key, opts)
 	})
 }
@@ -119,7 +125,7 @@ func (c *Client) ValidateToken(ctx context.Context, token string, opts *Validate
 // access token) and returns the first successful result, mirroring the Node
 // validateIdentityOnToken.
 func (c *Client) ValidateIdentityOnToken(ctx context.Context, token string, opts *ValidateTokenOptions) (*Entity, error) {
-	formatted, publicKey, err := c.extractCredentials(ctx, token, JWTHeader)
+	formatted, snapshot, err := c.extractCredentials(ctx, token, JWTHeader)
 	if err != nil {
 		return nil, err
 	}
@@ -130,7 +136,7 @@ func (c *Client) ValidateIdentityOnToken(ctx context.Context, token string, opts
 	}
 	resolvers := []tokenResolver{c.authResolver, access}
 
-	return c.validateWithKeyRefresh(ctx, publicKey, func(key string) (*Entity, error) {
+	return c.validateWithKeyRefresh(ctx, formatted, snapshot, func(key string) (*Entity, error) {
 		var lastErr error
 		for _, r := range resolvers {
 			entity, err := r.validateToken(ctx, formatted, key, opts)
@@ -143,19 +149,29 @@ func (c *Client) ValidateIdentityOnToken(ctx context.Context, token string, opts
 	})
 }
 
-// validateWithKeyRefresh retries validation once with a refreshed key when the
-// signature does not match the cached one.
-func (c *Client) validateWithKeyRefresh(ctx context.Context, publicKey string, validate func(key string) (*Entity, error)) (*Entity, error) {
-	entity, err := validate(publicKey)
+// validateWithKeyRefresh retries validation once with refreshed keys when the
+// signature does not match any cached one.
+func (c *Client) validateWithKeyRefresh(ctx context.Context, token string, snapshot *keySnapshot, validate func(key string) (*Entity, error)) (*Entity, error) {
+	entity, err := validateWithAnyKey(token, snapshot, validate)
 	if !errors.Is(err, errInvalidSignature) {
 		return entity, err
 	}
 
-	refreshedKey := c.publicKeys.refresh(ctx, publicKey)
-	if refreshedKey == publicKey {
+	refreshed := c.publicKeys.refresh(ctx, snapshot)
+	if refreshed == snapshot {
 		return nil, err
 	}
-	return validate(refreshedKey)
+	return validateWithAnyKey(token, refreshed, validate)
+}
+
+func validateWithAnyKey(token string, snapshot *keySnapshot, validate func(key string) (*Entity, error)) (*Entity, error) {
+	for _, key := range selectPublicKeys(snapshot.keys, token) {
+		entity, err := validate(key.pem)
+		if !errors.Is(err, errInvalidSignature) {
+			return entity, err
+		}
+	}
+	return nil, newInvalidSignature()
 }
 
 func (c *Client) resolverFor(ctx context.Context, headerType AuthHeaderType) (tokenResolver, error) {
@@ -172,16 +188,16 @@ func (c *Client) resolverFor(ctx context.Context, headerType AuthHeaderType) (to
 	return nil, newFailedToAuthenticate()
 }
 
-func (c *Client) extractCredentials(ctx context.Context, token string, headerType AuthHeaderType) (string, string, error) {
+func (c *Client) extractCredentials(ctx context.Context, token string, headerType AuthHeaderType) (string, *keySnapshot, error) {
 	if headerType == JWTHeader {
 		token = strings.TrimPrefix(token, "Bearer ")
 	}
-	publicKey, err := c.GetPublicKey(ctx)
+	snapshot, err := c.publicKeys.get(ctx)
 	if err != nil {
-		c.log.Error("failed to get public key", "error", err)
-		return "", "", newFailedToAuthenticate()
+		c.log.Error("failed to get public keys", "error", err)
+		return "", nil, newFailedToAuthenticate()
 	}
-	return token, publicKey, nil
+	return token, snapshot, nil
 }
 
 // ensureAPIClient lazily builds the authenticated HTTP client and access-token
@@ -215,27 +231,25 @@ func (c *Client) ensureAccessResolver(ctx context.Context) (*accessTokenResolver
 	return c.accessResolver, nil
 }
 
-func (c *Client) fetchPublicKey(ctx context.Context) (string, error) {
+func (c *Client) fetchPublicKeys(ctx context.Context) ([]publicKey, error) {
 	api, err := c.ensureAPIClient(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
-	c.log.Info("going to get identity service configuration")
-	resp, err := api.Get(ctx, c.cfg.IdentityService+"/resources/configurations/v1", nil)
+	c.log.Info("going to get identity service public keys")
+	resp, err := api.Get(ctx, c.cfg.IdentityService+jwksPath, nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("public key request failed with status %d", resp.StatusCode)
+		return nil, fmt.Errorf("public keys request failed with status %d", resp.StatusCode)
 	}
-	var body struct {
-		PublicKey string `json:"publicKey"`
-	}
-	if err := resp.JSON(&body); err != nil {
-		return "", err
+	var keySet jsonWebKeySet
+	if err := resp.JSON(&keySet); err != nil {
+		return nil, err
 	}
 
-	c.log.Info("got identity service public key")
-	return body.PublicKey, nil
+	c.log.Info("got identity service public keys")
+	return keySet.publicKeys()
 }

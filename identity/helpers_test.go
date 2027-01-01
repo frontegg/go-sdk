@@ -4,7 +4,9 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
+	"math/big"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -30,3 +32,18 @@ func signToken(t *testing.T, key *rsa.PrivateKey, claims map[string]any) string 
 	require.NoError(t, err)
 	return s
 }
+
+func newJWK(t *testing.T, pub, kid string) jsonWebKey {
+	t.Helper()
+	key, err := jwt.ParseRSAPublicKeyFromPEM([]byte(pub))
+	require.NoError(t, err)
+	return jsonWebKey{
+		ID:       kid,
+		Type:     "RSA",
+		Use:      "sig",
+		Modulus:  base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+		Exponent: base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+	}
+}
+
+func newKeySet(keys ...jsonWebKey) jsonWebKeySet { return jsonWebKeySet{Keys: keys} }

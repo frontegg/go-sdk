@@ -86,7 +86,7 @@ go-sdk/
 - **IdentityClient:** two-resolver chain (authorization → access-token);
   `ValidateToken(ctx, token, opts, type)` and `ValidateIdentityOnToken`;
   `withRolesAndPermissions`; step-up (`acr`/`amr`/`maxAge`); public key fetched
-  from `${identity}/resources/configurations/v1` and cached.
+  from `${identity}/resources/configurations/v1/.well-known/jwks.json` and cached.
 - **Middleware:** reads `authorization` (Bearer → JWT) then `x-api-key`
   (→ AccessToken); 401 when no header, `StatusCodeError.StatusCode` (else 401) on
   failure; decoded entity stored on the request via a `context.Context` value

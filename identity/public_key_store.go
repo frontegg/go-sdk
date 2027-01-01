@@ -7,12 +7,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
-
 	"github.com/frontegg/go-sdk/internal/logger"
 )
 
 const (
+	keysLifetime        = 5 * time.Minute
 	refreshCooldown     = 30 * time.Second
 	initialFailureDelay = time.Second
 	maxFailureDelay     = 30 * time.Second
@@ -20,18 +19,25 @@ const (
 )
 
 var (
-	errPublicKeyBackoff = errors.New("public key is unavailable, waiting before the next fetch")
-	errPublicKeyMissing = errors.New("public key is missing from the response")
+	errPublicKeysBackoff  = errors.New("public keys are unavailable, waiting before the next fetch")
+	errPublicKeysMissing  = errors.New("public keys are missing from the response")
+	errMalformedPublicKey = errors.New("public key is malformed")
 )
 
-// publicKeyStore caches the last good public key and limits how often it is fetched.
+// keySnapshot is the result of one successful fetch.
+type keySnapshot struct {
+	keys      []publicKey
+	expiresAt time.Time
+}
+
+// publicKeyStore caches the last good public keys and limits how often they are fetched.
 type publicKeyStore struct {
-	fetch func(context.Context) (string, error)
+	fetch func(context.Context) ([]publicKey, error)
 	now   func() time.Time
 	log   logger.Logger
 
 	mu           sync.Mutex
-	key          string
+	snapshot     *keySnapshot
 	pinned       bool
 	nextFetchAt  time.Time
 	failureDelay time.Duration
@@ -43,40 +49,44 @@ type keyFetch struct {
 	err  error
 }
 
-func newPublicKeyStore(fetch func(context.Context) (string, error)) *publicKeyStore {
+func newPublicKeyStore(fetch func(context.Context) ([]publicKey, error)) *publicKeyStore {
 	return &publicKeyStore{fetch: fetch, now: time.Now, log: logger.Default()}
 }
 
 // pin sets a caller-provided key that is never fetched or refreshed.
-func (s *publicKeyStore) pin(key string) {
-	s.key = key
+func (s *publicKeyStore) pin(pem string) {
+	s.snapshot = &keySnapshot{keys: []publicKey{{pem: pem}}}
 	s.pinned = true
 }
 
-func (s *publicKeyStore) get(ctx context.Context) (string, error) {
+// get returns expired keys while new ones are loaded in the background.
+func (s *publicKeyStore) get(ctx context.Context) (*keySnapshot, error) {
 	s.mu.Lock()
-	if s.pinned || s.key != "" {
+	if s.snapshot != nil {
 		defer s.mu.Unlock()
-		return s.key, nil
+		if !s.pinned && !s.now().Before(s.snapshot.expiresAt) {
+			s.startFetchLocked(ctx)
+		}
+		return s.snapshot, nil
 	}
 	pending := s.startFetchLocked(ctx)
 	s.mu.Unlock()
 
 	if pending == nil {
-		return "", errPublicKeyBackoff
+		return nil, errPublicKeysBackoff
 	}
 	if err := pending.wait(ctx); err != nil {
-		return "", err
+		return nil, err
 	}
 	return s.current(), nil
 }
 
-// refresh returns the last good key when a new one cannot be fetched or is not due yet.
-func (s *publicKeyStore) refresh(ctx context.Context, rejectedKey string) string {
+// refresh returns the last good keys when new ones cannot be fetched or are not due yet.
+func (s *publicKeyStore) refresh(ctx context.Context, rejected *keySnapshot) *keySnapshot {
 	s.mu.Lock()
-	if s.pinned || s.key != rejectedKey {
+	if s.pinned || s.snapshot != rejected {
 		defer s.mu.Unlock()
-		return s.key
+		return s.snapshot
 	}
 	pending := s.startFetchLocked(ctx)
 	s.mu.Unlock()
@@ -87,10 +97,10 @@ func (s *publicKeyStore) refresh(ctx context.Context, rejectedKey string) string
 	return s.current()
 }
 
-func (s *publicKeyStore) current() string {
+func (s *publicKeyStore) current() *keySnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.key
+	return s.snapshot
 }
 
 // startFetchLocked joins the running fetch or starts one, and returns nil during backoff.
@@ -111,18 +121,15 @@ func (s *publicKeyStore) run(ctx context.Context, current *keyFetch) {
 	ctx, cancel := context.WithTimeout(ctx, keyFetchTimeout)
 	defer cancel()
 
-	key, err := s.fetch(ctx)
-	if err == nil {
-		err = checkPublicKey(key)
-	}
+	keys, err := s.fetch(ctx)
 	if err != nil {
-		s.log.Error("failed to fetch public key", "error", err)
+		s.log.Error("failed to fetch public keys", "error", err)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil {
-		s.key = key
+		s.snapshot = &keySnapshot{keys: keys, expiresAt: s.now().Add(keysLifetime)}
 		s.failureDelay = 0
 		s.nextFetchAt = s.now().Add(refreshCooldown)
 	} else {
@@ -141,14 +148,6 @@ func (f *keyFetch) wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-func checkPublicKey(key string) error {
-	if key == "" {
-		return errPublicKeyMissing
-	}
-	_, err := jwt.ParseRSAPublicKeyFromPEM([]byte(key))
-	return err
 }
 
 func withJitter(delay time.Duration) time.Duration {

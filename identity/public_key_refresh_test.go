@@ -27,27 +27,27 @@ func (c *fakeClock) now() time.Time {
 func (c *fakeClock) advance(d time.Duration) { c.offset.Add(int64(d)) }
 
 type keyEndpoint struct {
-	key    atomic.Value
+	keySet atomic.Value
 	status atomic.Int64
 	calls  atomic.Int64
 	delay  time.Duration
 }
 
 func (e *keyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/identity/resources/configurations/v1" {
+	if r.URL.Path != "/identity"+jwksPath {
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "vendor-token", "expiresIn": 3600})
 		return
 	}
 	e.calls.Add(1)
 	time.Sleep(e.delay)
 	w.WriteHeader(int(e.status.Load()))
-	_ = json.NewEncoder(w).Encode(map[string]any{"publicKey": e.key.Load()})
+	_ = json.NewEncoder(w).Encode(e.keySet.Load())
 }
 
 func newRefreshClient(t *testing.T, key string) (*Client, *keyEndpoint, *fakeClock) {
 	t.Helper()
 	endpoint := &keyEndpoint{delay: 5 * time.Millisecond}
-	endpoint.key.Store(key)
+	endpoint.keySet.Store(newKeySet(newJWK(t, key, "vendor")))
 	endpoint.status.Store(http.StatusOK)
 	srv := httptest.NewServer(endpoint)
 	t.Cleanup(srv.Close)
@@ -100,7 +100,7 @@ func TestKeyChangeIsPickedUpWithoutRestart(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			client, endpoint, clock := newRefreshClient(t, oldPub)
 			require.NoError(t, validate(client, signToken(t, oldKey, userClaims())))
-			endpoint.key.Store(newPub)
+			endpoint.keySet.Store(newKeySet(newJWK(t, newPub, "vendor")))
 			clock.advance(refreshCooldown)
 
 			assert.NoError(t, run(client))
@@ -166,12 +166,13 @@ func TestFailedRefreshKeepsLastGoodKey(t *testing.T) {
 	newKey, newPub := newKeyPair(t)
 	responses := map[string]struct {
 		status int64
-		key    string
+		keySet jsonWebKeySet
 	}{
-		"rate limited":  {http.StatusTooManyRequests, newPub},
-		"server error":  {http.StatusInternalServerError, newPub},
-		"empty key":     {http.StatusOK, ""},
-		"malformed key": {http.StatusOK, "maintenance"},
+		"rate limited":       {http.StatusTooManyRequests, newKeySet(newJWK(t, newPub, "vendor"))},
+		"server error":       {http.StatusInternalServerError, newKeySet(newJWK(t, newPub, "vendor"))},
+		"empty key set":      {http.StatusOK, newKeySet()},
+		"key without values": {http.StatusOK, newKeySet(jsonWebKey{ID: "vendor", Type: "RSA"})},
+		"malformed key":      {http.StatusOK, newKeySet(jsonWebKey{ID: "vendor", Type: "RSA", Modulus: "%", Exponent: "AQAB"})},
 	}
 	for name, response := range responses {
 		t.Run(name, func(t *testing.T) {
@@ -180,7 +181,7 @@ func TestFailedRefreshKeepsLastGoodKey(t *testing.T) {
 			require.NoError(t, validate(client, oldToken))
 			clock.advance(refreshCooldown)
 			endpoint.status.Store(response.status)
-			endpoint.key.Store(response.key)
+			endpoint.keySet.Store(response.keySet)
 
 			assert.Error(t, validate(client, newToken))
 			assert.Error(t, validate(client, newToken))
@@ -188,7 +189,7 @@ func TestFailedRefreshKeepsLastGoodKey(t *testing.T) {
 			assert.EqualValues(t, 2, endpoint.calls.Load())
 
 			endpoint.status.Store(http.StatusOK)
-			endpoint.key.Store(newPub)
+			endpoint.keySet.Store(newKeySet(newJWK(t, newPub, "vendor")))
 			clock.advance(initialFailureDelay)
 			assert.NoError(t, validate(client, newToken))
 		})
@@ -262,4 +263,71 @@ func TestFailedRefreshIsLoggedOnce(t *testing.T) {
 
 	validateConcurrently(client, signToken(t, unknownKey, userClaims()), 20)
 	assert.EqualValues(t, 1, log.errors.Load())
+}
+
+func TestAnyPublishedKeyIsAccepted(t *testing.T) {
+	_, oldPub := newKeyPair(t)
+	newKey, newPub := newKeyPair(t)
+	keyIDs := map[string]struct{ oldID, newID, tokenID string }{
+		"same key ID":            {"vendor", "vendor", "vendor"},
+		"different key IDs":      {"old", "vendor", "vendor"},
+		"unknown key ID":         {"old", "new", "vendor"},
+		"token without a key ID": {"old", "new", ""},
+	}
+	for name, ids := range keyIDs {
+		t.Run(name, func(t *testing.T) {
+			client, endpoint, _ := newRefreshClient(t, oldPub)
+			endpoint.keySet.Store(newKeySet(newJWK(t, oldPub, ids.oldID), newJWK(t, newPub, ids.newID)))
+			token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims(userClaims()))
+			if ids.tokenID != "" {
+				token.Header["kid"] = ids.tokenID
+			}
+			signed, err := token.SignedString(newKey)
+			require.NoError(t, err)
+
+			assert.NoError(t, validate(client, signed))
+			assert.EqualValues(t, 1, endpoint.calls.Load())
+		})
+	}
+}
+
+func TestKeysThatCannotVerifyRS256AreIgnored(t *testing.T) {
+	key, pub := newKeyPair(t)
+	client, endpoint, _ := newRefreshClient(t, pub)
+	endpoint.keySet.Store(newKeySet(jsonWebKey{Type: "AKP"}, jsonWebKey{Type: "RSA", Use: "enc"}, newJWK(t, pub, "vendor")))
+
+	assert.NoError(t, validate(client, signToken(t, key, userClaims())))
+}
+
+func TestRemovedKeyIsRejectedAfterTheKeysExpire(t *testing.T) {
+	oldKey, oldPub := newKeyPair(t)
+	_, newPub := newKeyPair(t)
+	client, endpoint, clock := newRefreshClient(t, oldPub)
+	oldToken := signToken(t, oldKey, userClaims())
+	require.NoError(t, validate(client, oldToken))
+	endpoint.keySet.Store(newKeySet(newJWK(t, newPub, "vendor")))
+
+	clock.advance(keysLifetime - time.Nanosecond)
+	require.NoError(t, validate(client, oldToken))
+	assert.EqualValues(t, 1, endpoint.calls.Load())
+
+	clock.advance(time.Nanosecond)
+	require.NoError(t, validate(client, oldToken))
+	assert.Eventually(t, func() bool { return validate(client, oldToken) != nil }, time.Second, time.Millisecond)
+	assert.EqualValues(t, 2, endpoint.calls.Load())
+}
+
+func TestExpiredKeysAreKeptWhenReloadingFails(t *testing.T) {
+	key, pub := newKeyPair(t)
+	client, endpoint, clock := newRefreshClient(t, pub)
+	token := signToken(t, key, userClaims())
+	require.NoError(t, validate(client, token))
+	endpoint.status.Store(http.StatusInternalServerError)
+	clock.advance(keysLifetime)
+
+	for _, err := range validateConcurrently(client, token, 20) {
+		assert.NoError(t, err)
+	}
+	assert.Eventually(t, func() bool { return endpoint.calls.Load() == 2 }, time.Second, time.Millisecond)
+	assert.NoError(t, validate(client, token))
 }
