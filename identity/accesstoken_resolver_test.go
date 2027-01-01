@@ -21,8 +21,8 @@ func identityServer(t *testing.T, pub string, routes map[string]http.HandlerFunc
 	mux.HandleFunc("/auth/vendor", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"token": "vendor-tok", "expiresIn": 3600})
 	})
-	mux.HandleFunc("/identity/resources/configurations/v1", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]string{"publicKey": pub})
+	mux.HandleFunc("/identity"+jwksPath, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(newKeySet(newJWK(t, pub, "vendor")))
 	})
 	for pattern, h := range routes {
 		mux.HandleFunc(pattern, h)

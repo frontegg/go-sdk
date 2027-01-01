@@ -28,8 +28,14 @@ var (
 	ErrMissingAMR             = errors.New("missing amr")
 )
 
+var errInvalidSignature = fmt.Errorf("invalid signature: %w", ErrFailedToAuthenticate)
+
 func newFailedToAuthenticate() *StatusCodeError {
 	return &StatusCodeError{StatusCode: 401, Message: "Failed to verify authentication", kind: ErrFailedToAuthenticate}
+}
+
+func newInvalidSignature() *StatusCodeError {
+	return &StatusCodeError{StatusCode: 401, Message: "Failed to verify authentication", kind: errInvalidSignature}
 }
 
 func newInsufficientPermission() *StatusCodeError {
