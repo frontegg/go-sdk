@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/frontegg/go-sdk/config"
+	"github.com/frontegg/go-sdk/internal/logger"
 )
 
 type fakeClock struct{ offset atomic.Int64 }
@@ -167,9 +168,10 @@ func TestFailedRefreshKeepsLastGoodKey(t *testing.T) {
 		status int64
 		key    string
 	}{
-		"rate limited": {http.StatusTooManyRequests, newPub},
-		"server error": {http.StatusInternalServerError, newPub},
-		"empty key":    {http.StatusOK, ""},
+		"rate limited":  {http.StatusTooManyRequests, newPub},
+		"server error":  {http.StatusInternalServerError, newPub},
+		"empty key":     {http.StatusOK, ""},
+		"malformed key": {http.StatusOK, "maintenance"},
 	}
 	for name, response := range responses {
 		t.Run(name, func(t *testing.T) {
@@ -238,4 +240,26 @@ func TestPinnedKeyIsNeverRefreshed(t *testing.T) {
 
 	assert.ErrorIs(t, validate(client, signToken(t, unknownKey, userClaims())), ErrFailedToAuthenticate)
 	assert.Zero(t, endpoint.calls.Load())
+}
+
+type errorCounter struct {
+	logger.Logger
+	errors atomic.Int64
+}
+
+func (l *errorCounter) Error(string, ...any) { l.errors.Add(1) }
+
+func TestFailedRefreshIsLoggedOnce(t *testing.T) {
+	key, pub := newKeyPair(t)
+	unknownKey, _ := newKeyPair(t)
+	client, endpoint, clock := newRefreshClient(t, pub)
+	log := &errorCounter{Logger: logger.Default()}
+	client.publicKeys.log = log
+	client.log = log
+	require.NoError(t, validate(client, signToken(t, key, userClaims())))
+	endpoint.status.Store(http.StatusInternalServerError)
+	clock.advance(refreshCooldown)
+
+	validateConcurrently(client, signToken(t, unknownKey, userClaims()), 20)
+	assert.EqualValues(t, 1, log.errors.Load())
 }

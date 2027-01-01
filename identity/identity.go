@@ -82,6 +82,7 @@ func New(creds Credentials, opts ...Option) *Client {
 	for _, o := range opts {
 		o(c)
 	}
+	c.publicKeys.log = c.log
 	if c.creds.ClientID == "" {
 		c.creds.ClientID = os.Getenv("FRONTEGG_CLIENT_ID")
 	}
@@ -150,10 +151,7 @@ func (c *Client) validateWithKeyRefresh(ctx context.Context, publicKey string, v
 		return entity, err
 	}
 
-	refreshedKey, refreshErr := c.publicKeys.refresh(ctx, publicKey)
-	if refreshErr != nil {
-		c.log.Error("failed to refresh public key, keeping the last good key", "error", refreshErr)
-	}
+	refreshedKey := c.publicKeys.refresh(ctx, publicKey)
 	if refreshedKey == publicKey {
 		return nil, err
 	}

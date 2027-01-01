@@ -6,6 +6,10 @@ import (
 	"math/rand/v2"
 	"sync"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/frontegg/go-sdk/internal/logger"
 )
 
 const (
@@ -24,6 +28,7 @@ var (
 type publicKeyStore struct {
 	fetch func(context.Context) (string, error)
 	now   func() time.Time
+	log   logger.Logger
 
 	mu           sync.Mutex
 	key          string
@@ -39,7 +44,7 @@ type keyFetch struct {
 }
 
 func newPublicKeyStore(fetch func(context.Context) (string, error)) *publicKeyStore {
-	return &publicKeyStore{fetch: fetch, now: time.Now}
+	return &publicKeyStore{fetch: fetch, now: time.Now, log: logger.Default()}
 }
 
 // pin sets a caller-provided key that is never fetched or refreshed.
@@ -67,20 +72,19 @@ func (s *publicKeyStore) get(ctx context.Context) (string, error) {
 }
 
 // refresh returns the last good key when a new one cannot be fetched or is not due yet.
-func (s *publicKeyStore) refresh(ctx context.Context, rejectedKey string) (string, error) {
+func (s *publicKeyStore) refresh(ctx context.Context, rejectedKey string) string {
 	s.mu.Lock()
 	if s.pinned || s.key != rejectedKey {
 		defer s.mu.Unlock()
-		return s.key, nil
+		return s.key
 	}
 	pending := s.startFetchLocked(ctx)
 	s.mu.Unlock()
 
-	if pending == nil {
-		return rejectedKey, nil
+	if pending != nil {
+		_ = pending.wait(ctx)
 	}
-	err := pending.wait(ctx)
-	return s.current(), err
+	return s.current()
 }
 
 func (s *publicKeyStore) current() string {
@@ -108,8 +112,11 @@ func (s *publicKeyStore) run(ctx context.Context, current *keyFetch) {
 	defer cancel()
 
 	key, err := s.fetch(ctx)
-	if err == nil && key == "" {
-		err = errPublicKeyMissing
+	if err == nil {
+		err = checkPublicKey(key)
+	}
+	if err != nil {
+		s.log.Error("failed to fetch public key", "error", err)
 	}
 
 	s.mu.Lock()
@@ -134,6 +141,14 @@ func (f *keyFetch) wait(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func checkPublicKey(key string) error {
+	if key == "" {
+		return errPublicKeyMissing
+	}
+	_, err := jwt.ParseRSAPublicKeyFromPEM([]byte(key))
+	return err
 }
 
 func withJitter(delay time.Duration) time.Duration {
