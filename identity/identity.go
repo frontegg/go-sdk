@@ -2,6 +2,8 @@ package identity
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -27,10 +29,9 @@ type Client struct {
 	log     logger.Logger
 
 	authResolver *authorizationResolver
+	publicKeys   *publicKeyStore
 
 	mu             sync.Mutex
-	publicKey      string
-	publicKeySet   bool
 	apiClient      *httpclient.Client
 	accessResolver *accessTokenResolver
 }
@@ -59,12 +60,11 @@ func WithLogger(l logger.Logger) Option {
 	}
 }
 
-// WithPublicKey injects a PEM public key, skipping the network fetch. Useful for
-// tests and offline validation.
+// WithPublicKey injects a PEM public key, skipping the network fetch. The key is
+// never refreshed. Useful for tests and offline validation.
 func WithPublicKey(pem string) Option {
 	return func(c *Client) {
-		c.publicKey = pem
-		c.publicKeySet = true
+		c.publicKeys.pin(pem)
 	}
 }
 
@@ -78,6 +78,7 @@ func New(creds Credentials, opts ...Option) *Client {
 		log:          logger.Default(),
 		authResolver: &authorizationResolver{},
 	}
+	c.publicKeys = newPublicKeyStore(c.fetchPublicKey)
 	for _, o := range opts {
 		o(c)
 	}
@@ -93,21 +94,7 @@ func New(creds Credentials, opts ...Option) *Client {
 // GetPublicKey returns the vendor's JWT public key, fetching and caching it on
 // first use.
 func (c *Client) GetPublicKey(ctx context.Context) (string, error) {
-	c.mu.Lock()
-	if c.publicKeySet {
-		key := c.publicKey
-		c.mu.Unlock()
-		return key, nil
-	}
-	c.mu.Unlock()
-
-	if err := c.fetchPublicKey(ctx); err != nil {
-		return "", err
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.publicKey, nil
+	return c.publicKeys.get(ctx)
 }
 
 // ValidateToken validates a token of the given header type and returns the
@@ -122,7 +109,9 @@ func (c *Client) ValidateToken(ctx context.Context, token string, opts *Validate
 	if err != nil {
 		return nil, err
 	}
-	return resolver.validateToken(ctx, formatted, publicKey, opts)
+	return c.validateWithKeyRefresh(ctx, publicKey, func(key string) (*Entity, error) {
+		return resolver.validateToken(ctx, formatted, key, opts)
+	})
 }
 
 // ValidateIdentityOnToken tries every resolver in order (authorization, then
@@ -140,18 +129,35 @@ func (c *Client) ValidateIdentityOnToken(ctx context.Context, token string, opts
 	}
 	resolvers := []tokenResolver{c.authResolver, access}
 
-	var lastErr error
-	for _, r := range resolvers {
-		entity, err := r.validateToken(ctx, formatted, publicKey, opts)
-		if err == nil {
-			return entity, nil
+	return c.validateWithKeyRefresh(ctx, publicKey, func(key string) (*Entity, error) {
+		var lastErr error
+		for _, r := range resolvers {
+			entity, err := r.validateToken(ctx, formatted, key, opts)
+			if err == nil {
+				return entity, nil
+			}
+			lastErr = err
 		}
-		lastErr = err
-	}
-	if lastErr != nil {
 		return nil, lastErr
+	})
+}
+
+// validateWithKeyRefresh retries validation once with a refreshed key when the
+// signature does not match the cached one.
+func (c *Client) validateWithKeyRefresh(ctx context.Context, publicKey string, validate func(key string) (*Entity, error)) (*Entity, error) {
+	entity, err := validate(publicKey)
+	if !errors.Is(err, errInvalidSignature) {
+		return entity, err
 	}
-	return nil, newFailedToAuthenticate()
+
+	refreshedKey, refreshErr := c.publicKeys.refresh(ctx, publicKey)
+	if refreshErr != nil {
+		c.log.Error("failed to refresh public key, keeping the last good key", "error", refreshErr)
+	}
+	if refreshedKey == publicKey {
+		return nil, err
+	}
+	return validate(refreshedKey)
 }
 
 func (c *Client) resolverFor(ctx context.Context, headerType AuthHeaderType) (tokenResolver, error) {
@@ -211,28 +217,27 @@ func (c *Client) ensureAccessResolver(ctx context.Context) (*accessTokenResolver
 	return c.accessResolver, nil
 }
 
-func (c *Client) fetchPublicKey(ctx context.Context) error {
+func (c *Client) fetchPublicKey(ctx context.Context) (string, error) {
 	api, err := c.ensureAPIClient(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	c.log.Info("going to get identity service configuration")
 	resp, err := api.Get(ctx, c.cfg.IdentityService+"/resources/configurations/v1", nil)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return "", fmt.Errorf("public key request failed with status %d", resp.StatusCode)
 	}
 	var body struct {
 		PublicKey string `json:"publicKey"`
 	}
 	if err := resp.JSON(&body); err != nil {
-		return err
+		return "", err
 	}
 
-	c.mu.Lock()
-	c.publicKey = body.PublicKey
-	c.publicKeySet = true
-	c.mu.Unlock()
 	c.log.Info("got identity service public key")
-	return nil
+	return body.PublicKey, nil
 }

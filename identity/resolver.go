@@ -2,7 +2,9 @@ package identity
 
 import (
 	"context"
+	"crypto/rsa"
 	"encoding/json"
+	"errors"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -28,6 +30,9 @@ func verifyAndDecode(token, publicKey string) (*Entity, error) {
 	if _, err := parser.ParseWithClaims(token, claims, func(*jwt.Token) (any, error) {
 		return key, nil
 	}); err != nil {
+		if errors.Is(err, rsa.ErrVerification) {
+			return nil, newInvalidSignature()
+		}
 		return nil, newFailedToAuthenticate()
 	}
 
