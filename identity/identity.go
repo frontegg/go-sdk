@@ -251,5 +251,5 @@ func (c *Client) fetchPublicKeys(ctx context.Context) ([]publicKey, error) {
 	}
 
 	c.log.Info("got identity service public keys")
-	return keySet.publicKeys()
+	return keySet.publicKeys(c.log)
 }

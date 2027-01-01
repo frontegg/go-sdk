@@ -20,7 +20,7 @@ const (
 
 var (
 	errPublicKeysBackoff  = errors.New("public keys are unavailable, waiting before the next fetch")
-	errPublicKeysMissing  = errors.New("public keys are missing from the response")
+	errPublicKeysMissing  = errors.New("the response has no usable public keys")
 	errMalformedPublicKey = errors.New("public key is malformed")
 )
 

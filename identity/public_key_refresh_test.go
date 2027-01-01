@@ -299,6 +299,23 @@ func TestKeysThatCannotVerifyRS256AreIgnored(t *testing.T) {
 	assert.NoError(t, validate(client, signToken(t, key, userClaims())))
 }
 
+func TestValidKeysAreUsedWhenAnotherKeyIsMalformed(t *testing.T) {
+	key, pub := newKeyPair(t)
+	malformedKeys := map[string]jsonWebKey{
+		"missing values":  {ID: "vendor", Type: "RSA"},
+		"invalid modulus": {ID: "vendor", Type: "RSA", Modulus: "%", Exponent: "AQAB"},
+		"short modulus":   {ID: "vendor", Type: "RSA", Modulus: "AQAB", Exponent: "AQAB"},
+	}
+	for name, malformedKey := range malformedKeys {
+		t.Run(name, func(t *testing.T) {
+			client, endpoint, _ := newRefreshClient(t, pub)
+			endpoint.keySet.Store(newKeySet(malformedKey, newJWK(t, pub, "vendor")))
+
+			assert.NoError(t, validate(client, signToken(t, key, userClaims())))
+		})
+	}
+}
+
 func TestRemovedKeyIsRejectedAfterTheKeysExpire(t *testing.T) {
 	oldKey, oldPub := newKeyPair(t)
 	_, newPub := newKeyPair(t)

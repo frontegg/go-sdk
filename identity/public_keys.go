@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"math/big"
 
+	"github.com/frontegg/go-sdk/internal/logger"
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const minExponent = 3
+const (
+	minExponent    = 3
+	minModulusBits = 1024
+)
 
 type publicKey struct {
 	id  string
@@ -30,7 +34,8 @@ type jsonWebKey struct {
 	Exponent string `json:"e"`
 }
 
-func (s jsonWebKeySet) publicKeys() ([]publicKey, error) {
+// publicKeys skips malformed keys, so that they do not block the valid ones.
+func (s jsonWebKeySet) publicKeys(log logger.Logger) ([]publicKey, error) {
 	var keys []publicKey
 	for _, key := range s.Keys {
 		if key.Type != "RSA" || key.Use == "enc" {
@@ -38,7 +43,8 @@ func (s jsonWebKeySet) publicKeys() ([]publicKey, error) {
 		}
 		encoded, err := key.toPEM()
 		if err != nil {
-			return nil, err
+			log.Error("skipping a malformed public key", "error", err)
+			continue
 		}
 		keys = append(keys, publicKey{id: key.ID, pem: encoded})
 	}
@@ -59,7 +65,7 @@ func (k jsonWebKey) toPEM() (string, error) {
 	}
 
 	key := &rsa.PublicKey{N: new(big.Int).SetBytes(modulus), E: int(new(big.Int).SetBytes(exponent).Int64())}
-	if key.N.Sign() == 0 || key.E < minExponent {
+	if key.N.BitLen() < minModulusBits || key.E < minExponent {
 		return "", errMalformedPublicKey
 	}
 	der, err := x509.MarshalPKIXPublicKey(key)
